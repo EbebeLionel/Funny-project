@@ -74,3 +74,33 @@ export const fetchFlavorOptionsAction = async (limit = 6): Promise<FlavorOption[
     .slice(0, limit)
     .map((f) => ({ id: f.id, name: nameFromSlug(f.slug) }));
 };
+
+export type CategoryOption = {
+  id: number;
+  name: string;
+};
+
+/**
+ * Image categories to offer as Fresh feed filters. Only categories with at
+ * least one image mapped to them, so a chip never leads to an empty feed.
+ */
+export const fetchCategoryOptionsAction = async (): Promise<CategoryOption[]> => {
+  const supabase = await createClient();
+  const [categories, mappings] = await Promise.all([
+    supabase.from("common_use_categories").select("id, name"),
+    supabase.from("common_use_category_image_mappings").select("common_use_category_id"),
+  ]);
+
+  if (categories.error || mappings.error) {
+    console.error("Error fetching image categories:", categories.error ?? mappings.error);
+    return [];
+  }
+
+  const used = new Set(
+    (mappings.data ?? []).map((m) => m.common_use_category_id).filter((id) => id !== null)
+  );
+  return (categories.data ?? [])
+    .filter((c) => used.has(c.id) && c.name?.trim())
+    .map((c) => ({ id: Number(c.id), name: (c.name ?? "").trim() }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+};

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchPopularCaptionsAction } from "@/app/actions/captions/fetch-popular-captions-action";
+import { fetchRisingCaptionsAction } from "@/app/actions/captions/fetch-rising-captions-action";
 import {
   toggleCaptionVoteAction,
   fetchUserCaptionVotesAction,
@@ -67,12 +68,18 @@ type PopularCaption = {
   like_count: number;
   is_common_use: boolean;
   created_at: string;
+  /** Rising only: net score gained in the last 7 days. */
+  gained?: number;
 };
 
-type PopularCaptionsFilter = "all" | "year" | "past30" | "week";
+type PopularCaptionsFilter = "rising" | "all" | "year" | "past30" | "week";
+
+/** Window (days) the Rising tab measures score gained over. */
+const RISING_DAYS = 7;
 
 interface PopularCaptionsPageClientProps {
   initialFilter?: PopularCaptionsFilter;
+  risingHref?: string;
   pastWeekHref?: string;
   pastMonthHref?: string;
   pastYearHref?: string;
@@ -83,16 +90,75 @@ interface PopularCaptionsPageClientProps {
 }
 
 const filterOptions: Array<{ key: PopularCaptionsFilter; label: string }> = [
+  { key: "rising", label: "Rising" },
   { key: "week", label: "Past Week" },
   { key: "past30", label: "Past Month" },
   { key: "year", label: "Past Year" },
   { key: "all", label: "All Time" },
 ];
 
-type CardCaption = Pick<PopularCaption, "id" | "content" | "image_url" | "like_count">;
+// Segmented control geometry, derived from the number of tabs.
+const TAB_COUNT = filterOptions.length;
+const TAB_WIDTH = `${100 / TAB_COUNT}%`;
+const TAB_DIVIDERS = Array.from({ length: TAB_COUNT - 1 }, (_, i) => i + 1);
+const tabIndex = (key: PopularCaptionsFilter) =>
+  Math.max(0, filterOptions.findIndex((option) => option.key === key));
+/** Round the outer corners of the first and last tab only. */
+const tabRounding = (key: PopularCaptionsFilter) => {
+  const index = tabIndex(key);
+  if (index === 0) return "rounded-l-3xl rounded-r-none";
+  if (index === TAB_COUNT - 1) return "rounded-r-3xl rounded-l-none";
+  return "rounded-none";
+};
+
+type CardCaption = Pick<PopularCaption, "id" | "content" | "image_url" | "like_count" | "gained">;
+
+/** Ranked list for a tab: Rising is computed from recent votes. */
+const fetchTabCaptions = async (filter: PopularCaptionsFilter): Promise<PopularCaption[]> =>
+  filter === "rising"
+    ? fetchRisingCaptionsAction(100, RISING_DAYS)
+    : fetchPopularCaptionsAction(100, filter);
 
 /** A caption the user voted on recently; `vote` is null after they remove it. */
-type RecentVote = CardCaption & { vote: 1 | -1 | null };
+type RecentVote = CardCaption & { vote: 1 | -1 | null; votedAt: string };
+
+/** A gap longer than this between two votes starts a new voting session. */
+const SESSION_GAP_MS = 30 * 60 * 1000;
+
+type VoteSession = { start: number; votes: RecentVote[] };
+
+/** Split votes (newest first) into sessions; `start` is the first vote's list index. */
+const groupSessions = (votes: RecentVote[]): VoteSession[] => {
+  const sessions: VoteSession[] = [];
+  votes.forEach((vote, index) => {
+    const last = sessions[sessions.length - 1];
+    const previous = votes[index - 1];
+    const gap = previous ? Date.parse(previous.votedAt) - Date.parse(vote.votedAt) : 0;
+    if (!last || gap > SESSION_GAP_MS) {
+      sessions.push({ start: index, votes: [vote] });
+    } else {
+      last.votes.push(vote);
+    }
+  });
+  return sessions;
+};
+
+/** "Today, 3:40 PM", "Yesterday, 9:05 AM" or "Mon, Nov 30, 3:40 PM". */
+const formatSessionTime = (iso: string) => {
+  const date = new Date(iso);
+  const time = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return `Today, ${time}`;
+  if (date.toDateString() === yesterday.toDateString()) return `Yesterday, ${time}`;
+  const day = date.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+  return `${day}, ${time}`;
+};
 
 /** Recent votes loaded per page: two rows of the widest grid. */
 const RECENT_PAGE_SIZE = 8;
@@ -155,6 +221,15 @@ function Top100Card({
           <div className="flex items-center gap-2">
             <BrandImage variant="mark" alt="Crackd" className="w-6 h-6" />
             <span className="text-primary text-sm font-bold">Crackd</span>
+            {caption.gained !== undefined && caption.gained > 0 && (
+              <span
+                className="rounded-full bg-primary/15 px-2 py-0.5 text-xs font-semibold
+                           text-primary"
+                title={`Score gained in the last ${RISING_DAYS} days`}
+              >
+                {`+${caption.gained} this week`}
+              </span>
+            )}
           </div>
 
           {/* Right: Upvote/Downvote counter */}
@@ -262,6 +337,7 @@ function Top100Card({
 
 export default function PopularCaptionsPageClient({
   initialFilter = "week",
+  risingHref,
   pastWeekHref,
   pastMonthHref,
   pastYearHref,
@@ -287,6 +363,7 @@ export default function PopularCaptionsPageClient({
 
   const [filter, setFilter] = useState<PopularCaptionsFilter>(initialFilter);
   const filterHrefs: Partial<Record<PopularCaptionsFilter, string>> = {
+    rising: risingHref,
     week: pastWeekHref,
     past30: pastMonthHref,
     year: pastYearHref,
@@ -322,6 +399,7 @@ export default function PopularCaptionsPageClient({
           image_url: v.imageUrl ?? "",
           like_count: v.score,
           vote: v.vote,
+          votedAt: v.votedAt,
         }));
         setRecentVotes((prev) => {
           const base = from === 0 ? [] : prev;
@@ -357,7 +435,7 @@ export default function PopularCaptionsPageClient({
     const fetchData = async () => {
       try {
         setIsLoading(true);
-        const captions = await fetchPopularCaptionsAction(100, filter);
+        const captions = await fetchTabCaptions(filter);
         const auth = await checkAuthStatusAction();
         setIsAuthenticated(auth.isAuthenticated && !auth.isAnonymous);
         setPopularCaptions(captions);
@@ -664,29 +742,29 @@ export default function PopularCaptionsPageClient({
           style={{ height: "44px" }}
         >
           <div
-            className="relative flex justify-between w-full max-w-[470px] 
+            className="relative flex justify-between w-full max-w-[560px] 
                         h-[36px] sm:h-[44px] bg-transparent rounded-3xl mx-auto
                         border border-[#666363] overflow-hidden"
           >
             <div
               className={[
-                "absolute inset-y-0 left-0 w-1/4 rounded-[16px]",
+                "absolute inset-y-0 left-0 w-1/5 rounded-[16px]",
                 "bg-gray-500/20 animate-skeleton",
               ].join(" ")}
             />
             {/* Filter buttons skeleton */}
             <div className="w-full flex relative z-10">
               {filterOptions.map(({ label }) => (
-                <div key={label} className="w-1/4 flex items-center justify-center">
+                <div key={label} className="flex-1 flex items-center justify-center">
                   <div className="h-4 w-16 bg-gray-400 rounded animate-skeleton" />
                 </div>
               ))}
             </div>
-            {[1, 2, 3].map((i) => (
+            {TAB_DIVIDERS.map((i) => (
               <div
                 key={i}
                 className="absolute top-0 bottom-0 w-[2px] bg-[#666363]"
-                style={{ left: `${i * 25}%` }}
+                style={{ left: `${(i * 100) / TAB_COUNT}%` }}
               />
             ))}
           </div>
@@ -718,46 +796,31 @@ export default function PopularCaptionsPageClient({
 
       <div className="flex justify-center mb-8 relative" style={{ height: "44px" }}>
         <div
-          className="relative flex justify-between w-full max-w-[470px] h-[36px] sm:h-[44px] 
+          className="relative flex justify-between w-full max-w-[560px] h-[36px] sm:h-[44px]
                       bg-transparent rounded-3xl mx-auto border border-[#666363] overflow-hidden"
         >
           {/* Primary Slider */}
           <div
-            className={`absolute top-0 left-0 h-[36px] sm:h-[44px] w-1/4 rounded-[16px] 
+            className={`absolute top-0 left-0 h-[36px] sm:h-[44px] rounded-[16px]
               bg-primary dark:bg-primary/40
-                       transition-all duration-300 ${
-                        filter === "week"
-                          ? "rounded-l-3xl rounded-r-none"
-                          : filter === "all"
-                          ? "rounded-r-3xl rounded-l-none"
-                          : "rounded-none"
-                      }`}
+                       transition-all duration-300 ${tabRounding(filter)}`}
             style={{
-              transform: `translateX(${(
-                filter === "week" ? 0 :
-                filter === "past30" ? 100 :
-                filter === "year" ? 200 : 300
-              )}%)`,
+              width: TAB_WIDTH,
+              transform: `translateX(${tabIndex(filter) * 100}%)`,
             }}
           />
 
           {/* Buttons */}
           {filterOptions.map(({ key, label }) => {
             const isActive = filter === key;
-            const className = `relative w-1/4 h-full flex items-center justify-center
+            const className = `relative h-full flex-1 flex items-center justify-center
                           text-xs sm:text-sm md:text-base font-normal leading-[120%]
-                          tracking-[-0.02em] z-10 transition-colors 
+                          tracking-[-0.02em] z-10 transition-colors
                           duration-200 ${
                             isActive
                               ? "text-white dark:text-white border-2 border-primary"
                               : "text-gray-800 dark:text-[#9A9A9A]"
-                          } ${
-                            key === "week"
-                              ? "rounded-l-3xl rounded-r-none"
-                              : key === "all"
-                              ? "rounded-r-3xl rounded-l-none"
-                              : "rounded-none"
-                          }`;
+                          } ${tabRounding(key)}`;
 
             const href = filterHrefs[key];
             if (href) {
@@ -781,11 +844,11 @@ export default function PopularCaptionsPageClient({
           })}
 
           {/* Vertical Borders */}
-          {[1, 2, 3].map((i) => (
+          {TAB_DIVIDERS.map((i) => (
             <div
               key={i}
               className="absolute top-0 bottom-0 w-[2px] bg-[#666363]"
-              style={{ left: `${i * 25}%` }}
+              style={{ left: `${(i * 100) / TAB_COUNT}%` }}
             />
           ))}
         </div>
@@ -831,18 +894,56 @@ export default function PopularCaptionsPageClient({
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
-                {recentVotes.map((caption, index) => (
-                  <Top100Card
-                    key={caption.id}
-                    caption={caption}
-                    vote={caption.vote}
-                    saved={savedCaptions.includes(caption.id)}
-                    onOpen={() => handleRecentClick(index)}
-                    onVote={(value) => void handleRecentVote(caption.id, value)}
-                    onSave={() => void handleSlideSave(caption.id)}
-                  />
-                ))}
+              {/* Grouped into voting sessions so the user can see where they
+                  stopped last time (third PM review). */}
+              <div className="space-y-8">
+                {groupSessions(recentVotes).map((session, sessionIndex) => {
+                  const ended = formatSessionTime(session.votes[0].votedAt);
+                  const count = session.votes.length;
+                  const countLabel = `${count} vote${count === 1 ? "" : "s"}`;
+                  return (
+                    <div key={session.votes[0].id}>
+                      <div
+                        className={`mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 ${
+                          sessionIndex === 0
+                            ? "rounded-xl border border-primary/40 bg-primary/5 px-4 py-2"
+                            : ""
+                        }`}
+                      >
+                        <h3 className="text-sm font-semibold">
+                          {sessionIndex === 0 ? "Your last session" : "Earlier session"}
+                        </h3>
+                        <span className="text-xs text-muted-foreground">
+                          {`Ended ${ended} · ${countLabel}`}
+                        </span>
+                        {sessionIndex === 0 && (
+                          <Link
+                            href="/fresh"
+                            className="ml-auto text-xs font-medium text-primary hover:underline"
+                          >
+                            Pick up where you left off
+                          </Link>
+                        )}
+                      </div>
+                      <div
+                        className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4
+                                   gap-6"
+                      >
+                        {session.votes.map((caption, i) => (
+                          <Top100Card
+                            key={caption.id}
+                            caption={caption}
+                            vote={caption.vote}
+                            saved={savedCaptions.includes(caption.id)}
+                            onOpen={() => handleRecentClick(session.start + i)}
+                            onVote={(value) => void handleRecentVote(caption.id, value)}
+                            onSave={() => void handleSlideSave(caption.id)}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
               {recentHasMore && (
                 <div className="flex justify-center mt-8">
@@ -900,12 +1001,31 @@ export default function PopularCaptionsPageClient({
             </div>
           </div>
         </div>
-      {visibleCaptions.length === 0 ? (
-        <p className="text-center text-gray-400 mt-12 text-lg">
-          {recentVotesPeriod
-            ? `No captions created ${recentVotesPeriod.label} have been voted up yet.`
-            : "No captions found."}
+      {filter === "rising" && (
+        <p className="w-full max-w-7xl mx-auto px-4 mb-6 text-sm text-muted-foreground">
+          {`Captions that gained the most score from votes in the last ${RISING_DAYS} days, ` +
+            "however old they are. Votes from Fresh show up here first."}
         </p>
+      )}
+      {visibleCaptions.length === 0 ? (
+        <div className="mt-12 flex flex-col items-center gap-4 text-center">
+          <p className="text-gray-400 text-lg">
+            {filter === "rising"
+              ? `No caption has gained score in the last ${RISING_DAYS} days yet.`
+              : recentVotesPeriod
+                ? `No captions created ${recentVotesPeriod.label} have been voted up yet.`
+                : "No captions found."}
+          </p>
+          {filter === "rising" && (
+            <Link
+              href="/fresh"
+              className="px-4 py-2 rounded-full bg-primary text-white text-sm font-medium
+                         hover:bg-primary/90 transition-colors"
+            >
+              Rate captions in Fresh
+            </Link>
+          )}
+        </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
           {visibleCaptions.map((caption, index) => (

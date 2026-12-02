@@ -25,6 +25,7 @@ import {
   fetchCaptionScoresAction,
   fetchFreshCaptionsAction,
   type FreshCaption,
+  type FreshOrder,
 } from "@/app/actions/captions/fetch-fresh-captions-action";
 import {
   fetchRatingStatsAction,
@@ -33,7 +34,9 @@ import {
   type Top100Win,
 } from "@/app/actions/captions/fetch-rating-stats-action";
 import {
+  fetchCategoryOptionsAction,
   fetchFlavorOptionsAction,
+  type CategoryOption,
   type FlavorOption,
 } from "@/app/actions/captions/fetch-flavor-options-action";
 import { toggleCaptionVoteAction } from "@/app/actions/captions";
@@ -158,35 +161,123 @@ function GoalRing({ value, goal }: { value: number; goal: number }) {
   );
 }
 
-/** Flavor chips that restart the feed with one humor flavor. */
-function FlavorChips({
-  flavors,
-  active,
-  onPick,
-}: {
+const chipClass = (active: boolean) =>
+  cn(
+    "shrink-0 rounded-full border px-3 py-1 text-xs font-medium transition-colors",
+    active
+      ? "border-primary bg-primary text-white"
+      : "border-[#666363] hover:border-primary hover:text-primary"
+  );
+
+const ORDER_LABELS: Record<FreshOrder, string> = {
+  least: "Least rated",
+  newest: "Newest",
+};
+
+type FilterBarProps = {
+  order: FreshOrder;
+  onOrder: (order: FreshOrder) => void;
   flavors: FlavorOption[];
-  active: FlavorOption | null;
-  onPick: (flavor: FlavorOption | null) => void;
-}) {
-  if (flavors.length === 0) return null;
+  flavor: FlavorOption | null;
+  onFlavor: (flavor: FlavorOption | null) => void;
+  categories: CategoryOption[];
+  category: CategoryOption | null;
+  onCategory: (category: CategoryOption | null) => void;
+};
+
+/**
+ * Controls above the card: ordering, humor flavor and image category. Any
+ * change restarts the queue with the new settings.
+ */
+function FilterBar({
+  order,
+  onOrder,
+  flavors,
+  flavor,
+  onFlavor,
+  categories,
+  category,
+  onCategory,
+}: FilterBarProps) {
   return (
-    <div className="flex flex-wrap justify-center gap-2">
-      {flavors.map((flavor) => (
-        <button
-          key={flavor.id}
-          type="button"
-          onClick={() => onPick(flavor)}
-          aria-pressed={active?.id === flavor.id}
-          className={cn(
-            "rounded-full border px-3 py-1 text-xs font-medium transition-colors",
-            active?.id === flavor.id
-              ? "border-primary bg-primary text-white"
-              : "border-[#666363] hover:border-primary hover:text-primary"
-          )}
+    <div className="mb-4 space-y-2">
+      <div className="flex items-center gap-2">
+        <div
+          role="group"
+          aria-label="Order"
+          className="inline-flex shrink-0 rounded-full border border-[#666363] p-0.5"
         >
-          {flavor.name}
-        </button>
-      ))}
+          {(Object.keys(ORDER_LABELS) as FreshOrder[]).map((key) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => onOrder(key)}
+              aria-pressed={order === key}
+              className={cn(
+                "rounded-full px-3 py-1 text-xs font-medium transition-colors",
+                order === key
+                  ? "bg-primary text-white"
+                  : "text-muted-foreground hover:text-primary"
+              )}
+            >
+              {ORDER_LABELS[key]}
+            </button>
+          ))}
+        </div>
+        {flavors.length > 0 && (
+          <>
+            <label htmlFor="fresh-flavor" className="sr-only">
+              Humor flavor
+            </label>
+            <select
+              id="fresh-flavor"
+              value={flavor?.id ?? ""}
+              onChange={(event) =>
+                onFlavor(flavors.find((f) => f.id === Number(event.target.value)) ?? null)
+              }
+              className={cn(
+                "min-w-0 flex-1 rounded-full border px-3 py-1.5 text-xs bg-white",
+                "dark:bg-black",
+                flavor ? "border-primary text-primary" : "border-[#666363]"
+              )}
+            >
+              <option value="">All humor flavors</option>
+              {flavors.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
+      </div>
+      {categories.length > 0 && (
+        <div
+          role="group"
+          aria-label="Image category"
+          className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none]"
+        >
+          <button
+            type="button"
+            onClick={() => onCategory(null)}
+            aria-pressed={category === null}
+            className={chipClass(category === null)}
+          >
+            All images
+          </button>
+          {categories.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => onCategory(c)}
+              aria-pressed={category?.id === c.id}
+              className={chipClass(category?.id === c.id)}
+            >
+              {c.name}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -429,10 +520,16 @@ export default function FreshFeedClient({
   const [wrappedUp, setWrappedUp] = useState(false);
   // Upvoted captions now in the Top 100 that the user has not been told about.
   const [wins, setWins] = useState<Top100Win[]>([]);
+  // What Maya chose to see: one flavor, one image category, and the order.
+  // Refs mirror the state so loads started from callbacks read the latest.
   const [flavors, setFlavors] = useState<FlavorOption[]>([]);
-  const flavorsRequestedRef = useRef(false);
   const [flavor, setFlavor] = useState<FlavorOption | null>(null);
   const flavorRef = useRef<FlavorOption | null>(null);
+  const [categories, setCategories] = useState<CategoryOption[]>([]);
+  const [category, setCategory] = useState<CategoryOption | null>(null);
+  const categoryRef = useRef<CategoryOption | null>(null);
+  const [order, setOrder] = useState<FreshOrder>("least");
+  const orderRef = useRef<FreshOrder>("least");
 
   // Ids seen in this session so a refill never repeats a skipped caption.
   const seenIdsRef = useRef<Set<string>>(new Set(initialCaptions.map((c) => c.id)));
@@ -444,6 +541,8 @@ export default function FreshFeedClient({
   // Latest index, readable from async callbacks that outlive a render.
   const indexRef = useRef(0);
   indexRef.current = index;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
   // Captions whose vote request is still in flight; blocks a double vote on
   // the same card from a fast swipe followed by a key press.
   const pendingRef = useRef<Set<string>>(new Set());
@@ -542,7 +641,11 @@ export default function FreshFeedClient({
       const more = await fetchFreshCaptionsAction(
         PAGE_SIZE,
         Array.from(seenIdsRef.current),
-        flavorRef.current?.id ?? null
+        {
+          flavorId: flavorRef.current?.id ?? null,
+          categoryId: categoryRef.current?.id ?? null,
+          order: orderRef.current,
+        }
       );
       if (generation !== generationRef.current) return;
       const fresh = more.filter((c) => !seenIdsRef.current.has(c.id));
@@ -572,7 +675,14 @@ export default function FreshFeedClient({
   const resetQueue = useCallback(
     (options: { forgetSeen: boolean }) => {
       generationRef.current += 1;
-      if (options.forgetSeen) seenIdsRef.current = new Set();
+      if (options.forgetSeen) {
+        seenIdsRef.current = new Set();
+      } else {
+        // Captions loaded but never shown can come back under the new filters.
+        queueRef.current
+          .slice(indexRef.current + 1)
+          .forEach((c) => seenIdsRef.current.delete(c.id));
+      }
       setQueue([]);
       setIndex(0);
       setExhausted(false);
@@ -591,6 +701,44 @@ export default function FreshFeedClient({
     },
     [resetQueue]
   );
+
+  const pickCategory = useCallback(
+    (next: CategoryOption | null) => {
+      if (categoryRef.current?.id === next?.id) return;
+      categoryRef.current = next;
+      setCategory(next);
+      resetQueue({ forgetSeen: false });
+    },
+    [resetQueue]
+  );
+
+  const pickOrder = useCallback(
+    (next: FreshOrder) => {
+      if (orderRef.current === next) return;
+      orderRef.current = next;
+      setOrder(next);
+      resetQueue({ forgetSeen: false });
+    },
+    [resetQueue]
+  );
+
+  const clearFilters = useCallback(() => {
+    flavorRef.current = null;
+    categoryRef.current = null;
+    setFlavor(null);
+    setCategory(null);
+    resetQueue({ forgetSeen: false });
+  }, [resetQueue]);
+
+  // Filter choices for the bar above the card.
+  useEffect(() => {
+    fetchFlavorOptionsAction(12)
+      .then(setFlavors)
+      .catch((error) => console.error("Could not load flavors:", error));
+    fetchCategoryOptionsAction()
+      .then(setCategories)
+      .catch((error) => console.error("Could not load categories:", error));
+  }, []);
 
   // Refill before the queue runs dry.
   useEffect(() => {
@@ -739,15 +887,8 @@ export default function FreshFeedClient({
   // The feed widens to older captions once every near-zero caption is rated.
   const sawOlderPool = queue.some((c) => c.from_older_pool);
 
-  // Flavor filters are only offered once the new captions run out.
-  const needFlavors = sawOlderPool || isFinished;
-  useEffect(() => {
-    if (!needFlavors || flavorsRequestedRef.current) return;
-    flavorsRequestedRef.current = true;
-    fetchFlavorOptionsAction()
-      .then(setFlavors)
-      .catch((error) => console.error("Could not load flavors:", error));
-  }, [needFlavors]);
+  // Active filters in words, e.g. "Animals · Simple Match".
+  const filterLabel = [category?.name, flavor?.name].filter(Boolean).join(" · ");
 
   // Counters shown in the header: database totals plus votes since they loaded.
   const sinceStats = stats ? ratedCount - stats.sessionBase : 0;
@@ -886,47 +1027,33 @@ export default function FreshFeedClient({
         </div>
       )}
 
-      {/* Active flavor filter */}
-      {flavor && !isFinished && (
-        <div
-          className="mb-4 flex items-center justify-between gap-2 rounded-xl bg-gray-50
-                     dark:bg-neutral-800 px-4 py-2 text-sm"
-        >
-          <span>
-            {"Showing "}
-            <span className="font-semibold text-primary">{flavor.name}</span>
-            {" captions"}
-          </span>
-          <button
-            type="button"
-            onClick={() => pickFlavor(null)}
-            className="text-xs font-medium text-primary hover:underline"
-          >
-            All captions
-          </button>
-        </div>
+      {/* Order, humor flavor and image category */}
+      {!wrappedUp && (
+        <FilterBar
+          order={order}
+          onOrder={pickOrder}
+          flavors={flavors}
+          flavor={flavor}
+          onFlavor={pickFlavor}
+          categories={categories}
+          category={category}
+          onCategory={pickCategory}
+        />
       )}
 
-      {/* Explain the switch to older captions and offer a way to narrow it */}
+      {/* Explain the switch to older captions and point at the filters */}
       {current?.from_older_pool && !wrappedUp && (
-        <div
+        <p
           className="mb-4 rounded-xl border border-dashed border-[#666363] px-4 py-3 text-sm
-                     text-muted-foreground space-y-2"
+                     text-muted-foreground"
           role="status"
         >
-          <p>
-            {flavor
-              ? `You've rated every new ${flavor.name} caption. ` +
-                "Here are older ones you haven't voted on yet."
-              : "You've rated every new caption. Here are older ones you haven't voted on yet."}
-          </p>
-          {!flavor && flavors.length > 0 && (
-            <>
-              <p className="text-xs">Or keep going with one humor flavor:</p>
-              <FlavorChips flavors={flavors} active={flavor} onPick={pickFlavor} />
-            </>
-          )}
-        </div>
+          {(filterLabel
+            ? `You've rated every new caption in ${filterLabel}. `
+            : "You've rated every new caption. ") +
+            "Here are older ones you haven't voted on yet. " +
+            "Use the filters above to narrow them down."}
+        </p>
       )}
 
       {/* Card */}
@@ -953,40 +1080,36 @@ export default function FreshFeedClient({
           <h2 className="text-2xl font-bold">
             {wrappedUp
               ? "Daily goal done"
-              : flavor
-                ? `You've rated everything in ${flavor.name}`
-                : sawOlderPool
-                  ? "You've rated everything available"
-                  : "You've seen everything fresh"}
+              : filterLabel && queue.length === 0
+                ? `No captions match ${filterLabel}`
+                : filterLabel
+                  ? `You've rated everything in ${filterLabel}`
+                  : sawOlderPool
+                    ? "You've rated everything available"
+                    : "You've seen everything fresh"}
           </h2>
           <p className="text-sm text-muted-foreground max-w-sm">
             {wrappedUp
               ? `You rated ${todayCount} captions today` +
                 (streak > 1 ? ` and your streak is at ${streak} days. ` : ". ") +
                 "Come back tomorrow to keep it going."
-              : flavor
-                ? "Try another flavor, or go back to all captions."
+              : filterLabel
+                ? "Pick another flavor or category above, or clear the filters."
                 : sawOlderPool
                   ? "You rated every new caption, then the older ones you hadn't voted on " +
-                    "that we could find. Pick a flavor below to keep going, or check back " +
-                    "later for new captions."
+                    "that we could find. Pick a flavor or category above to keep going, or " +
+                    "check back later for new captions."
                   : "Check back later for new captions, or see what's winning right now."}
           </p>
 
-          {!wrappedUp && flavors.length > 0 && (
-            <div className="w-full space-y-2">
-              <h3 className="text-sm font-semibold">Keep going with a humor flavor</h3>
-              <FlavorChips flavors={flavors} active={flavor} onPick={pickFlavor} />
-              {flavor && (
-                <button
-                  type="button"
-                  onClick={() => pickFlavor(null)}
-                  className="text-xs font-medium text-primary hover:underline"
-                >
-                  Back to all captions
-                </button>
-              )}
-            </div>
+          {!wrappedUp && filterLabel && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="text-sm font-medium text-primary hover:underline"
+            >
+              Clear filters
+            </button>
           )}
 
           {sessionRatings.length > 0 && (

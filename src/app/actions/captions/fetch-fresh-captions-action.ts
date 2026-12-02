@@ -18,6 +18,19 @@ export type FreshCaption = {
 
 /** How many candidate rows to pull from the database per request. */
 const POOL_SIZE = 300;
+/** In "newest" order, the most pages read looking for unrated captions. */
+const NEWEST_MAX_PAGES = 6;
+
+export type FreshOrder = "least" | "newest";
+
+export type FreshFeedOptions = {
+  /** Only captions of this humor flavor. */
+  flavorId?: number | null;
+  /** Only captions on images in this common-use category. */
+  categoryId?: number | null;
+  /** "least": least-judged first (default). "newest": most recent first. */
+  order?: FreshOrder;
+};
 /**
  * `like_count` is a net score (upvotes minus downvotes); there is no separate
  * vote count. A score inside this band means almost nobody has judged the
@@ -56,15 +69,18 @@ const shuffle = <T,>(items: T[]) => {
  *
  * - Leaves out captions the signed-in user has already voted on.
  * - Leaves out `excludeIds` (captions already shown in this session).
- * - Keeps only captions of one humor flavor when `flavorId` is set.
- * - Puts captions with few votes first, newest first within that, with some
- *   randomness so two people do not see the identical sequence.
+ * - Leaves out captions the signed-in user wrote.
+ * - Keeps only one humor flavor and/or one image category when those are set.
+ * - Order "least": captions with a score closest to zero first, from a random
+ *   page so two people do not see the identical sequence.
+ * - Order "newest": the newest captions first, with no randomness.
  */
 export const fetchFreshCaptionsAction = async (
   limit = 20,
   excludeIds: string[] = [],
-  flavorId: number | null = null
+  options: FreshFeedOptions = {}
 ): Promise<FreshCaption[]> => {
+  const { flavorId = null, categoryId = null, order = "least" } = options;
   const supabase = await createClient();
   const {
     data: { user },
@@ -88,28 +104,35 @@ export const fetchFreshCaptionsAction = async (
     }
   }
 
+  // The category lives on the image, through the mapping table, so it needs
+  // one more inner join; only add it when a category is chosen.
+  const imageJoin =
+    categoryId === null
+      ? "images!inner ( url, is_public )"
+      : "images!inner ( url, is_public, " +
+        "common_use_category_image_mappings!inner ( common_use_category_id ) )";
+
   const freshQuery = (nearZeroOnly: boolean) => {
     let query = supabase
       .from("captions")
-      .select(
-        `
-        id,
-        content,
-        image_id,
-        like_count,
-        created_datetime_utc,
-        images!inner (
-          url,
-          is_public
-        )
-      `,
-        { count: "exact" }
-      )
+      .select(`id, content, image_id, like_count, created_datetime_utc, ${imageJoin}`, {
+        count: "exact",
+      })
       .eq("is_public", true)
       .eq("images.is_public", true)
       .not("images.url", "is", null);
+    if (user) {
+      // Rating your own caption isn't a fair vote, so never show it.
+      query = query.neq("profile_id", user.id);
+    }
     if (flavorId !== null) {
       query = query.eq("humor_flavor_id", flavorId);
+    }
+    if (categoryId !== null) {
+      query = query.eq(
+        "images.common_use_category_image_mappings.common_use_category_id",
+        categoryId
+      );
     }
     if (nearZeroOnly) {
       query = query.gte("like_count", FRESH_SCORE_MIN).lte("like_count", FRESH_SCORE_MAX);
@@ -117,7 +140,33 @@ export const fetchFreshCaptionsAction = async (
     return query;
   };
 
+  const loadPage = async (nearZeroOnly: boolean, from: number) => {
+    const { data, error } = await freshQuery(nearZeroOnly)
+      .order("created_datetime_utc", { ascending: false })
+      .order("id", { ascending: true })
+      .range(from, from + POOL_SIZE - 1);
+
+    if (error) {
+      console.error("Error fetching Fresh feed candidates:", error);
+      throw new Error("Failed to fetch fresh captions");
+    }
+    return (data ?? []) as unknown as CandidateRow[];
+  };
+
+  const usable = (row: CandidateRow) => !excluded.has(row.id) && imageOf(row)?.url && row.content;
+
   const loadPool = async (nearZeroOnly: boolean) => {
+    if (order === "newest") {
+      // Walk from the newest page down until there is enough left to rate.
+      const rows: CandidateRow[] = [];
+      for (let page = 0; page < NEWEST_MAX_PAGES; page += 1) {
+        const batch = await loadPage(nearZeroOnly, page * POOL_SIZE);
+        rows.push(...batch.filter(usable));
+        if (rows.length >= limit || batch.length < POOL_SIZE) break;
+      }
+      return rows;
+    }
+
     // Count first so the random starting page is always inside the result set;
     // different sessions then see different captions.
     const { count, error: countError } = await freshQuery(nearZeroOnly)
@@ -132,29 +181,19 @@ export const fetchFreshCaptionsAction = async (
     if (total === 0) return [];
     const pages = Math.max(1, Math.ceil(total / POOL_SIZE));
     const from = Math.floor(Math.random() * pages) * POOL_SIZE;
-
-    const { data, error } = await freshQuery(nearZeroOnly)
-      .order("created_datetime_utc", { ascending: false })
-      .range(from, from + POOL_SIZE - 1);
-
-    if (error) {
-      console.error("Error fetching Fresh feed candidates:", error);
-      throw new Error("Failed to fetch fresh captions");
-    }
-    return (data ?? []) as unknown as CandidateRow[];
+    return (await loadPage(nearZeroOnly, from)).filter(usable);
   };
 
   // Prefer captions nobody has judged yet. If the user has worked through all
   // of those, widen to every public caption they have not voted on.
   let pool = await loadPool(true);
   let fromOlderPool = false;
-  if (pool.filter((row) => !excluded.has(row.id)).length === 0) {
+  if (pool.length === 0) {
     pool = await loadPool(false);
     fromOlderPool = true;
   }
 
   const candidates = pool
-    .filter((row) => !excluded.has(row.id) && imageOf(row)?.url && row.content)
     .map((row) => ({
       id: row.id,
       content: row.content ?? "",
@@ -165,12 +204,13 @@ export const fetchFreshCaptionsAction = async (
       from_older_pool: fromOlderPool,
     }));
 
-  // Randomise, then bring the least-judged captions (score closest to zero) to
-  // the front. Array.prototype.sort is stable, so the shuffled order survives
-  // inside each bucket.
-  const ordered = shuffle(candidates).sort(
-    (a, b) => Math.abs(a.like_count) - Math.abs(b.like_count)
-  );
+  // "newest" keeps the database order. Otherwise randomise, then bring the
+  // least-judged captions (score closest to zero) to the front;
+  // Array.prototype.sort is stable, so the shuffle survives inside each bucket.
+  const ordered =
+    order === "newest"
+      ? candidates
+      : shuffle(candidates).sort((a, b) => Math.abs(a.like_count) - Math.abs(b.like_count));
 
   return ordered.slice(0, limit);
 };
